@@ -1,0 +1,312 @@
+From: osborn port
+Subject: [PATCH 0251] osborn: DSX F12 live poll thread (Synaptics -> HID)
+
+Turn the DSX identification the probe already does (0184) into a
+live touch driver on osborn, mirroring the Novatek poll thread
+(santoni_touch_thread) and the Synaptics DSX vendor driver
+(synaptics_dsx_core.c, synaptics_rmi4_f12_abs_report).
+
+F12 data layout (vendor driver, struct synaptics_rmi4_f12_finger_data):
+Data1, at the F12 data base, is one 8-byte record per finger:
+  byte 0  object_type_and_status: 0x00 none, 0x01 finger,
+          0x02 stylus, 0x03 palm, 0x05 hovering, 0x06 gloved finger
+  byte 1  X low, byte 2 X high (16-bit little endian)
+  byte 3  Y low, byte 4 Y high
+  byte 5  Z, byte 6 Wx, byte 7 Wy
+Only status 0x01 / 0x06 are reported; anything else is "no contact"
+for that slot. Ten fingers, 80 bytes per frame.
+
+Sensor max X/Y come from F12 Control 8 (max_x/max_y, 16-bit LE at
+Ctrl8+0..3). Ctrl8's offset from the F12 control base is the number
+of present control registers before it (Ctrl0..Ctrl7 are each 1 byte),
+i.e. the popcount of the ctrl0..7 presence byte, which is query block
+byte 6 (Query 5 byte 1). If the read fails or the values are
+implausible, the panel size is used instead; the sensor max is
+normally equal to the panel resolution, so the axis flip is exact
+in that case.
+
+Axis flip: the Nut Pro 2 device tree flips both axes, so
+x = max_x - raw_x and y = max_y - raw_y, exactly as the vendor
+driver does for x_flip / y_flip. Coordinates are clamped to the
+panel (1080x2160); a raw value at or above the sensor max is dropped.
+
+Two layout facts are taken from the vendor driver and MUST be checked
+against the first boot's log (the probe already dumps the F12 query
+block as "f12q", dsx_touch_test dumps raw F12 frames, and this thread
+logs its first frame raw):
+  - DATA1_OFF (0): the vendor driver reads Data1 at data_base +
+    data0_is_present, i.e. 0 or 1 byte in. These firmwares use Data15
+    for finger presence, so Data0 is absent and Data1 starts at the
+    data base. If the first frame's X/Y come out shifted by one
+    byte, Data0 IS present and this must become 1.
+  - the Ctrl8 offset above (query block byte 6). If the sensor max
+    comes out wrong, the "f12q" dump shows the right byte.
+
+Only osborn starts this thread (gated on ARM64_BOARD_CONFIG_OSBORN);
+whyred/lavender behaviour is unchanged, and the thread shares the
+single touch_thread_started flag with the Novatek thread, so at most
+one poller ever runs.
+
+diff --git a/bsd/dev/santoni_touch.c b/bsd/dev/santoni_touch.c
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -1102,5 +1102,234 @@
+ static uint8_t touch_fw_addr;
+ static uint32_t touch_max_x, touch_max_y;
+ static int touch_thread_started;
+ static vm_offset_t touch_north;
++
++/*
++ * 0251: DSX F12 live poll (osborn). See the patch header for the layout.
++ * The probe (0184) only identifies the chip and runs the dsx_touch_test
++ * diagnostic; this is the thread that turns F12 data into HID touches on
++ * a normal boot, mirroring santoni_touch_thread and the Synaptics DSX
++ * vendor driver (synaptics_dsx_core.c, synaptics_rmi4_f12_abs_report).
++ */
++#define DSX_F12_MAX_FINGERS	10
++#define DSX_F12_RECORD_SIZE	8
++#define DSX_F12_DATA1_OFF	0
++
++#define DSX_F12_NO_OBJECT	0x00
++#define DSX_F12_FINGER		0x01
++#define DSX_F12_GLOVED_FINGER	0x06
++
++static uint16_t dsx_f12_data_base;
++static uint32_t dsx_max_x, dsx_max_y;
++static int dsx_ok;
++
++static unsigned
++dsx_popcount(uint8_t b)
++{
++	unsigned n = 0;
++
++	while (b) {
++		n += b & 1u;
++		b = (uint8_t)(b >> 1);
++	}
++	return n;
++}
++
++/*
++ * Read the F12 sensor limits for the poll thread. The vendor driver reads
++ * max_x/max_y from F12 Control 8 (16-bit little endian at Ctrl8+0..3);
++ * Ctrl8's offset is the popcount of the ctrl0..7 presence byte, query
++ * block byte 6. On any failure the panel size is used instead (the sensor
++ * max is normally equal to it, so the flip below stays exact).
++ */
++static void
++dsx_f12_params(const struct dsx_funcs *f)
++{
++	uint8_t q[12];
++	uint8_t c[4];
++	unsigned ctrl8_off;
++	uint32_t mx, my;
++
++	dsx_ok = 0;
++	if (!f->found_f12 || !f->f12_data) {
++		printf("WHYRED TOUCH: dsx no F12 data base, cannot poll\n");
++		return;
++	}
++	dsx_f12_data_base = f->f12_data;
++
++	mx = WHYRED_FB_WIDTH;
++	my = WHYRED_FB_HEIGHT;
++	if (dsx_read(DSX_ADDR, f->f12_query, q, sizeof(q)) == 0) {
++		ctrl8_off = dsx_popcount(q[6]);
++		if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_ctrl + ctrl8_off),
++		    c, sizeof(c)) == 0) {
++			uint32_t rx = (uint32_t)c[0] | ((uint32_t)c[1] << 8);
++			uint32_t ry = (uint32_t)c[2] | ((uint32_t)c[3] << 8);
++
++			if (rx > 0 && rx <= 8192u && ry > 0 && ry <= 8192u) {
++				mx = rx;
++				my = ry;
++			} else {
++				printf("WHYRED TOUCH: dsx ctrl8 max %u,%u "
++				    "implausible, using panel %ux%u\n", rx, ry,
++				    WHYRED_FB_WIDTH, WHYRED_FB_HEIGHT);
++			}
++		} else {
++			printf("WHYRED TOUCH: dsx ctrl8 read failed, using "
++			    "panel %ux%u\n", WHYRED_FB_WIDTH,
++			    WHYRED_FB_HEIGHT);
++		}
++	} else {
++		printf("WHYRED TOUCH: dsx f12 query re-read failed, using "
++		    "panel %ux%u\n", WHYRED_FB_WIDTH, WHYRED_FB_HEIGHT);
++	}
++	dsx_max_x = mx;
++	dsx_max_y = my;
++	dsx_ok = 1;
++	printf("WHYRED TOUCH: dsx f12 data 0x%04x max %ux%u\n",
++	    dsx_f12_data_base, dsx_max_x, dsx_max_y);
++}
++
++static void
++dsx_touch_thread(void *arg, wait_result_t wr)
++{
++	uint8_t buf[DSX_F12_MAX_FINGERS * DSX_F12_RECORD_SIZE];
++	int active[DSX_F12_MAX_FINGERS], last_x[DSX_F12_MAX_FINGERS],
++	    last_y[DSX_F12_MAX_FINGERS];
++	int irq_level;
++	unsigned i;
++	uint32_t idle_ms = 25;
++	uint64_t st_start;
++	unsigned st_frames = 0, st_events = 0, st_err = 0;
++	unsigned contacts = 0;
++
++	(void)arg;
++	(void)wr;
++	(void)PE_parse_boot_argn("sweetouchidle", &idle_ms, sizeof(idle_ms));
++	if (idle_ms < 2u || idle_ms > 200u) {
++		idle_ms = 25;
++	}
++	for (i = 0; i < DSX_F12_MAX_FINGERS; i++) {
++		active[i] = 0;
++		last_x[i] = 0;
++		last_y[i] = 0;
++	}
++	irq_level = touch_irq_ready ? pin_read(&touch_irq) : 1;
++	printf("WHYRED TOUCH: dsx poll irq %d max %ux%u\n", irq_level,
++	    dsx_max_x, dsx_max_y);
++	st_start = mach_absolute_time();
++	for (;;) {
++		uint32_t mask = 0;
++		int err;
++
++		if (touch_irq_ready) {
++			int level = pin_read(&touch_irq);
++
++			if (level != irq_level) {
++				irq_level = level;
++			}
++		}
++		err = dsx_read(DSX_ADDR,
++		    (uint16_t)(dsx_f12_data_base + DSX_F12_DATA1_OFF),
++		    buf, (int)sizeof(buf));
++		st_frames++;
++		if (err) {
++			st_err++;
++			delay(1000);
++			continue;
++		}
++		if (st_frames == 1) {
++			/* First frame, raw: validates DATA1_OFF and the
++			 * record layout against the dsx_touch_test dump. */
++			printf("WHYRED TOUCH: dsx first frame %02x %02x %02x "
++			    "%02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
++			    buf[6], buf[7], buf[8], buf[9], buf[10]);
++		}
++		for (i = 0; i < DSX_F12_MAX_FINGERS; i++) {
++			const uint8_t *p = buf + i * DSX_F12_RECORD_SIZE;
++			unsigned status = p[0];
++			unsigned rx, ry;
++			int px, py;
++
++			if (status != DSX_F12_FINGER &&
++			    status != DSX_F12_GLOVED_FINGER) {
++				continue;
++			}
++			rx = (unsigned)p[1] | ((unsigned)p[2] << 8);
++			ry = (unsigned)p[3] | ((unsigned)p[4] << 8);
++			if (rx >= dsx_max_x || ry >= dsx_max_y) {
++				continue;
++			}
++			/* DTB: both axes flipped. */
++			px = (int)(dsx_max_x - rx);
++			py = (int)(dsx_max_y - ry);
++			if (px < 0) {
++				px = 0;
++			} else if (px >= (int)WHYRED_FB_WIDTH) {
++				px = (int)WHYRED_FB_WIDTH - 1;
++			}
++			if (py < 0) {
++				py = 0;
++			} else if (py >= (int)WHYRED_FB_HEIGHT) {
++				py = (int)WHYRED_FB_HEIGHT - 1;
++			}
++			mask |= 1u << i;
++			if (!active[i] || last_x[i] != px || last_y[i] != py) {
++				st_events++;
++				sweet_hid_touch((int)i, 1, px, py);
++				active[i] = 1;
++				last_x[i] = px;
++				last_y[i] = py;
++			}
++		}
++		for (i = 0; i < DSX_F12_MAX_FINGERS; i++) {
++			if (active[i] && !(mask & (1u << i))) {
++				st_events++;
++				sweet_hid_touch((int)i, 0, last_x[i], last_y[i]);
++				active[i] = 0;
++			}
++		}
++		contacts = 0;
++		for (i = 0; i < DSX_F12_MAX_FINGERS; i++) {
++			if (active[i]) {
++				contacts++;
++			}
++		}
++		if (touch_abs_per_us != 0 &&
++		    mach_absolute_time() - st_start >=
++		    touch_abs_per_us * 10000000ull) {
++			if (st_events || st_err) {
++				printf("WHYRED TOUCH: dsx 10s frames %u err %u "
++				    "events %u contacts %u\n", st_frames,
++				    st_err, st_events, contacts);
++			}
++			st_frames = st_err = st_events = 0;
++			st_start = mach_absolute_time();
++		}
++		/* 2 ms between reads while touched; sweetouchidle ms (25)
++		 * when idle, same as the Novatek thread. */
++		delay(contacts ? 2000 : (int)(idle_ms * 1000u));
++	}
++}
++
++static void
++dsx_touch_start_thread(void)
++{
++	thread_t thread;
++	kern_return_t kr;
++
++	if (touch_thread_started) {
++		return;
++	}
++	kr = kernel_thread_start(dsx_touch_thread, NULL, &thread);
++	if (kr != KERN_SUCCESS) {
++		printf("WHYRED TOUCH: dsx poll thread failed %d\n", kr);
++		return;
++	}
++	touch_thread_started = 1;
++	thread_deallocate(thread);
++	printf("WHYRED TOUCH: dsx poll thread at 0x%02x, %ux%u\n",
++	    DSX_ADDR, dsx_max_x, dsx_max_y);
++}
+ 
+@@ -1645,7 +1645,13 @@
+ 	if (saw_rmi) {
+ 		touch_irq_setup(north);
+ 		dsx_diag();
+ 		dsx_identify(&dsx);
++#if defined(ARM64_BOARD_CONFIG_OSBORN)
++/* 0251: on osborn the DSX chip is the touch controller, so read
++ * its F12 limits now; the thread starts at the end of the probe,
++ * on a normal boot only. */
++dsx_f12_params(&dsx);
++#endif
+ 		if (touch_s) {
+ 			dsx_touch_test(&dsx, touch_s);
+ 		}
+@@ -1689,4 +1689,10 @@
+ 	if (nvt_ok && touch_s == 0) {
+ 		santoni_touch_start_thread();
+ 	}
++#if defined(ARM64_BOARD_CONFIG_OSBORN)
++/* 0251: osborn has no Novatek chip; the DSX thread is the poller. */
++	if (dsx_ok && touch_s == 0) {
++		dsx_touch_start_thread();
++	}
++#endif
+ 	return acks ? 0 : ENXIO;
