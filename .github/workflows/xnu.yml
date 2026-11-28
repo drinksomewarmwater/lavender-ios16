@@ -10,8 +10,8 @@ on:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
       machine_config:
-        description: xnu MACHINE_CONFIG (LAVENDER for this repository; WHYRED kept for the shared packer)
-        default: LAVENDER
+        description: xnu MACHINE_CONFIG (OSBORN for this fork; LAVENDER kept for the shared packer)
+        default: OSBORN
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
@@ -59,8 +59,8 @@ env:
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
-  # lavender-ios16: every push builds the Redmi Note 7 kernel.
-  MACHINE_CONFIG: ${{ inputs.machine_config || 'LAVENDER' }}
+  # lavender-ios16 (osborn fork): every push builds the Nut Pro 2 kernel.
+  MACHINE_CONFIG: ${{ inputs.machine_config || 'OSBORN' }}
   # ccache: xnu is ~2000 compiles; a patch usually changes a few of them
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}
@@ -275,7 +275,7 @@ jobs:
     needs: build
     # This legacy shim packer uses Whyred's panel, DTB and image policy.
     # Lavender's UniXNU payload/firmware are assembled by the consuming port.
-    if: ${{ (inputs.machine_config || 'LAVENDER') == 'WHYRED' }}
+    if: ${{ (inputs.machine_config || 'OSBORN') == 'WHYRED' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
