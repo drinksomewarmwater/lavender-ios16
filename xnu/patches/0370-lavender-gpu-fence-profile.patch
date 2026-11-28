@@ -1,12 +1,22 @@
-From: port_ios lavender
-Subject: [PATCH 0370] lavender: profile GPU blit fence waits
+NOTE (fork fix, 2026-11-28): 0358, 0367 and 0370 all landed in upstream merge c629ce0 and each
+rewrote ring_submit without accounting for the others, so the series could not apply. 0358 renamed ring_submit
+to ring_submit_trace (adding lav_mark_submit stage markers); 0367 (now rebased onto 0358) kept that name and
+added the incremental flush and quiet logging. This patch therefore merges the fence profiling into that same
+function instead of renaming it a second time: ring_submit_full(what, seq, profile) is the one core submit
+(0367 flush/logging + 0358 stage markers + 0370 profile timestamps), with ring_submit_trace / ring_submit /
+ring_submit_timed as thin wrappers, and the service stream calls ring_submit_full("service stream", seq, profile)
+so it gets both the seq and the profile. No behaviour is lost from any of the three patches; the features compose.
 
+diff --git a/bsd/dev/lavender_gpu.c b/bsd/dev/lavender_gpu.c
 --- a/bsd/dev/lavender_gpu.c
 +++ b/bsd/dev/lavender_gpu.c
-@@ -1032,16 +1032,30 @@
- static int ring_wait_polls = 300;
+@@ -1078,12 +1078,25 @@ ring_flush_written(void)
+ 	ring_flushed = to;
+ }
  
- /* Publish the packets and wait for the CP read pointer to catch up. */
++/* 0370 (merged onto 0358+0367): one core submit that carries both 0358's seq (for the panic-path progress
++ * markers) and 0370's profile (for fence timing). ring_submit_trace / ring_submit / ring_submit_timed are thin
++ * wrappers so the existing call sites do not change. */
 +struct lav_submit_profile {
 +	uint64_t wptr_time;
 +	uint64_t rptr_time;
@@ -15,40 +25,54 @@ Subject: [PATCH 0370] lavender: profile GPU blit fence waits
 +};
 +
  static int
--ring_submit(const char *what)
-+ring_submit_timed(const char *what, struct lav_submit_profile *profile)
+-ring_submit_trace(const char *what, uint32_t seq)
++ring_submit_full(const char *what, uint32_t seq, struct lav_submit_profile *profile)
  {
  	uint32_t rptr = 0;
  
- 	flush_dcache64((addr64_t)ring_pa, RING_BYTES, TRUE);
+ 	ring_flush_written();
 +	if (profile != NULL) {
 +		profile->wptr_time = mach_absolute_time();
 +	}
  	wr(gpu, A5_CP_RB_WPTR, ring_wptr);
- 	for (int i = 0; i < ring_wait_polls; i++) {
- 		rptr = rd(gpu, A5_CP_RB_RPTR);
- 		if (rptr == ring_wptr) {
+ 	if (seq) {
+ 		lav_mark_submit(seq, 2);
+@@ -1095,6 +1108,10 @@ ring_submit_trace(const char *what, uint32_t seq)
+ 			if (seq) {
+ 				lav_mark_submit(seq, 3);
+ 			}
 +			if (profile != NULL) {
 +				profile->rptr_time = mach_absolute_time();
 +				profile->rptr_polls = i + 1;
 +			}
- 			printf("LAVGPU: %s consumed: RPTR %u WPTR %u after %d ms\n",
- 			    what, rptr, ring_wptr, i * 10);
- 			return 0;
-@@ -1052,6 +1066,12 @@
- 	    "%08x AHB_ERR %08x\n", what, rptr, ring_wptr, rd(gpu, A5_RBBM_STATUS),
- 	    rd(gpu, A5_RBBM_INT_0_STATUS), rd(gpu, A5_RBBM_AHB_ERR_STATUS));
+ 			if (ring_nsubmit <= 32 || i >= 600) {
+ 				printf("LAVGPU: %s consumed: RPTR %u WPTR %u after %d polls\n",
+ 				    what, rptr, ring_wptr, i);
+@@ -1109,10 +1126,22 @@ ring_submit_trace(const char *what, uint32_t seq)
  	return -1;
+ }
+ 
++static int
++ring_submit_trace(const char *what, uint32_t seq)
++{
++	return ring_submit_full(what, seq, NULL);
++}
++
+ static int
+ ring_submit(const char *what)
+ {
+-	return ring_submit_trace(what, 0);
++	return ring_submit_full(what, 0, NULL);
 +}
 +
 +static int
-+ring_submit(const char *what)
++ring_submit_timed(const char *what, struct lav_submit_profile *profile)
 +{
-+	return ring_submit_timed(what, NULL);
++	return ring_submit_full(what, 0, profile);
  }
  
  static void
-@@ -2753,6 +2773,17 @@
+@@ -2814,6 +2843,17 @@ extern void LavenderGPUSelfTest(void);
  
  static int lav_svc_ready;
  static uint32_t lav_svc_seq;
@@ -66,10 +90,10 @@ Subject: [PATCH 0370] lavender: profile GPU blit fence waits
  
  int
  lavender_gpu_service_ready(void)
-@@ -2772,6 +2803,11 @@
- 		return 0;
+@@ -2834,6 +2874,11 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
  	}
  	seq = ++lav_svc_seq;
+ 	lav_mark_submit(seq, 1);
 +	struct lav_submit_profile sample = {};
 +	/* The Adreno copy encoder starts with the UCHE invalidate packet. */
 +	struct lav_submit_profile *profile = lav_fence_profile &&
@@ -78,18 +102,19 @@ Subject: [PATCH 0370] lavender: profile GPU blit fence waits
  	ring_wait_polls = 1500;				/* 15 s for a service stream */
  	for (uint32_t i = 0; i < count; i++) {
  		ring_put(dw[i]);
-@@ -2791,16 +2827,29 @@
+@@ -2853,7 +2898,7 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
  	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
  	*f = 0;
  	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
--	if (ring_submit("service stream") != 0) {
-+	if (ring_submit_timed("service stream", profile) != 0) {
+-	if (ring_submit_trace("service stream", seq) != 0) {
++	if (ring_submit_full("service stream", seq, profile) != 0) {
  		*status = EIO;
  		return 0;
  	}
- 	for (int i = 0; i < 10000; i++) {
+@@ -2861,9 +2906,22 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
  		flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
  		if (*f == seq) {
+ 			lav_mark_submit(seq, 4);
 +			if (profile != NULL) {
 +				uint64_t fence = mach_absolute_time();
 +
@@ -109,7 +134,7 @@ Subject: [PATCH 0370] lavender: profile GPU blit fence waits
  	}
  	{
  		vm_offset_t cbf = smmu_va + 0x8000u;
-@@ -2815,6 +2864,7 @@
+@@ -2878,6 +2936,7 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
  static void
  lav_service_start(int selftest)
  {
