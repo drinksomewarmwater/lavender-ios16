@@ -39,6 +39,20 @@ BOARDS = {
         'ecid': 0x4c4156454e444552,          # 'LAVENDER', synthetic
         'manifest': b'lavender boot manifest',
     },
+    # osborn (Smartisan Nut Pro 2, SDM660) -- WHY this entry exists:
+    # Same SoC as lavender (SDM660, Kryo 260, GICv3, SDCC v5) so every
+    # MMIO address in mkadt.py already applies. Only the panel differs:
+    # the BOE TD4310 is 1080x2160 (lavender's Tianma is 1080x2340), so
+    # panel_h, the fbcon size and the disp0 canvas all shrink by 180 rows.
+    # cpu_hz is the same 2.2 GHz A73 Gold clock. ecid is 'OSBORN' padded
+    # to 8 bytes (same synthetic scheme as lavender/whyred).
+    'osborn': {
+        'name': 'osborn', 'soc': 'sdm660',
+        'panel_w': 1080, 'panel_h': 2160,
+        'cpu_hz': 2200000000,
+        'ecid': 0x4f53424f524e0000,          # 'OSBORN\0\0', synthetic
+        'manifest': b'osborn boot manifest',
+    },
     'whyred': {
         'name': 'whyred', 'soc': 'sdm636',
         'panel_w': 1080, 'panel_h': 2160,
